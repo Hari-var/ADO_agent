@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ado-agent"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+    "azure-devops",
+    "msrest",
+    "python-dotenv",
+    "vida @ git+https://github.com/shashanktu/vida.git",
+]
+
+[tool.setuptools]
+py-modules = ["ado_agent"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ado_tools*"]

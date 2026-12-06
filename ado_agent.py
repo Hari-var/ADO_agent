@@ -67,4 +67,4 @@ async def ado_agent():
 
 if __name__ == "__main__":
     import asyncio
-    print(asyncio.run(AdoAgent.get_instance().run("list all repos in project MyProject")))
+    asyncio.run(AdoAgent.get_instance().run("list all repos in project MyProject"))

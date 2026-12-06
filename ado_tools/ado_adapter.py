@@ -6,42 +6,29 @@ import os
 from typing import Optional
 from azure.devops.connection import Connection  # type: ignore
 from msrest.authentication import BasicAuthentication  # type: ignore
-from vida.utils.clientConnection import get_credential  # type: ignore
+from vida.utils.AwsSecrets import (  # type: ignore
+    get_all_secrets as aws_get_all_secrets,
+    get_secret as aws_get_secret,
+    set_secret as aws_set_secret,
+)
 from vida.utils.logger import get_logger  # type: ignore
 
 logger = get_logger(__name__)
 
 
-class _AzureIdentityCredential(BasicAuthentication):
-    """Wraps azure-identity credential into msrest BasicAuthentication for ADO SDK."""
-    _ADO_SCOPE = "499b84ac-1321-427f-aa17-267ca6975798/.default"  # Azure DevOps resource
-
-    def __init__(self):
-        self._credential = get_credential()
-
-    def signed_session(self, session=None):
-        import requests
-        session = session or requests.Session()
-        token = self._credential.get_token(self._ADO_SCOPE).token
-        session.headers["Authorization"] = f"Bearer {token}"
-        return session
-
-
-# def get_ado_client():
-#     org_url = os.environ.get("ADO_ORG_URL")
-#     if not org_url:
-#         logger.error("[ado_adapter] ADO_ORG_URL environment variable is not set.")
-#         raise EnvironmentError("ADO_ORG_URL is not set.")
-#     logger.info(f"[ado_adapter] Creating ADO connection to {org_url}")
-#     return Connection(base_url=org_url, creds=_AzureIdentityCredential())
-
 def get_ado_client():
     org_url = os.environ.get("ADO_ORG_URL")
-    pat = os.environ.get("ADO_PAT")
     if not org_url:
         raise EnvironmentError("ADO_ORG_URL is not set.")
-    creds = BasicAuthentication("", pat) if pat else _AzureIdentityCredential()
-    return Connection(base_url=org_url, creds=creds)
+    pat_secret_name = os.environ.get("ADO_PAT_SECRET_NAME")
+    if not pat_secret_name:
+        raise EnvironmentError("ADO_PAT_SECRET_NAME is not set.")
+    pat = aws_get_secret(pat_secret_name)
+    if not pat:
+        raise RuntimeError(
+            f"Unable to load the Azure DevOps PAT from Secrets Manager secret '{pat_secret_name}'."
+        )
+    return Connection(base_url=org_url, creds=BasicAuthentication("", pat))
 
 
 
@@ -464,7 +451,6 @@ def ado_create_pipeline(project: str, name: str, repo_name: str, yaml_path: str,
         logger.error(f"[ado_adapter] [create_pipeline] Failed. Error: {e}", exc_info=True)
         raise
 
-
 # ── Dispatch ─────────────────────────────────────────────────────────────────
 
 def ado_dispatch_pipeline(project: str, pipeline_name: str, branch: str = "main", variables: dict = None) -> dict:
@@ -656,32 +642,36 @@ def ado_sync_kv_secret_to_pipeline_variable(
     vault_name: str | None = None,
     is_secret: bool = True,
 ) -> str:
-    """Read a secret from Key Vault and write it as a pipeline variable. Secret value never leaves this function."""
+    """Read a Secrets Manager secret and write it as a pipeline variable."""
     from azure.devops.v7_1.task_agent.models import VariableValue  # type: ignore
     resolved_var_name = var_name or kv_secret_name
-    vault = vault_name or _vault_name_from_env()
-    logger.info(f"[ado_adapter] [sync_kv_secret_to_pipeline_variable] Syncing KV secret '{kv_secret_name}' -> variable '{resolved_var_name}' in group '{group_name}', project '{project}', is_secret={is_secret}.")
+    prefix = _secret_prefix_from_env(vault_name)
+    logger.info(f"[ado_adapter] [sync_kv_secret_to_pipeline_variable] Syncing secret '{kv_secret_name}' -> variable '{resolved_var_name}' in group '{group_name}', project '{project}', is_secret={is_secret}.")
     try:
-        value = ado_get_keyvault_secret(kv_secret_name, vault)
+        value = ado_get_keyvault_secret(kv_secret_name, prefix)
         conn = get_ado_client()
         _ado_update_variable_group(conn, project, group_name, {resolved_var_name: VariableValue(value=value, is_secret=is_secret)})
         del value
-        logger.info(f"[ado_adapter] [sync_kv_secret_to_pipeline_variable] Secret '{kv_secret_name}' synced as variable '{resolved_var_name}' in group '{group_name}'.")
-        return f"Secret '{kv_secret_name}' from vault '{vault}' set as {'secret' if is_secret else 'non-secret'} variable '{resolved_var_name}' in group '{group_name}'."
+        logger.info(f"[ado_adapter] [sync_kv_secret_to_pipeline_variable] Secret synced as variable '{resolved_var_name}' in group '{group_name}'.")
+        return f"Secret '{kv_secret_name}' from AWS Secrets Manager set as {'secret' if is_secret else 'non-secret'} variable '{resolved_var_name}' in group '{group_name}'."
     except Exception as e:
         logger.error(f"[ado_adapter] [sync_kv_secret_to_pipeline_variable] Failed. project='{project}', group='{group_name}', secret='{kv_secret_name}'.")
         raise
 
 
-# ── Key Vault & GitHub Secrets ────────────────────────────────────────────────
+# ── AWS Secrets Manager & GitHub Secrets ─────────────────────────────────────
 
 def ado_list_keyvault_secrets(vault_name: str | None = None) -> list[str]:
-    """List all secret names from an Azure Key Vault."""
-    from vida.utils.AzureSecretsV2 import KeyVaultManager  # type: ignore
-    name = vault_name or _vault_name_from_env()
-    logger.info(f"[ado_adapter] [list_keyvault_secrets] Listing secrets from vault '{name}'.")
+    """List secret names within an AWS Secrets Manager name prefix."""
+    prefix = _secret_prefix_from_env(vault_name)
+    logger.info("[ado_adapter] [list_keyvault_secrets] Listing Secrets Manager secrets.")
     try:
-        result = KeyVaultManager(name).list_secrets()
+        names = aws_get_all_secrets()
+        if prefix:
+            prefix_path = f"{prefix}/"
+            result = [name[len(prefix_path):] for name in names if name.startswith(prefix_path)]
+        else:
+            result = names
         logger.info(f"[ado_adapter] [list_keyvault_secrets] Found {len(result)} secrets.")
         return result
     except Exception as e:
@@ -690,19 +680,17 @@ def ado_list_keyvault_secrets(vault_name: str | None = None) -> list[str]:
 
 
 def ado_get_keyvault_secret(secret_name: str, vault_name: str | None = None) -> str:
-    """Retrieve a secret value from an Azure Key Vault. Internal use only — never return to agent."""
-    from vida.utils.AzureSecretsV2 import KeyVaultManager  # type: ignore
-    name = vault_name or _vault_name_from_env()
-    logger.info(f"[ado_adapter] [get_keyvault_secret] Fetching secret '{secret_name}' from vault '{name}'.")
+    """Retrieve a Secrets Manager value internally; never return it to the agent."""
+    secret_id = _aws_secret_id(secret_name, _secret_prefix_from_env(vault_name))
+    logger.info("[ado_adapter] [get_keyvault_secret] Fetching a Secrets Manager secret.")
     try:
-        value = KeyVaultManager(name).get_secret(secret_name)
-        print(f"[ado_adapter] [get_keyvault_secret] Secret '{secret_name}' retrieved from vault '{name}'.")
-        if value is None:
-            raise ValueError(f"Secret '{secret_name}' not found in vault '{name}'.")
-        logger.info(f"[ado_adapter] [get_keyvault_secret] Secret '{secret_name}' retrieved.")
+        value = aws_get_secret(secret_id)
+        if not value:
+            raise ValueError("The requested Secrets Manager secret was not found or is empty.")
+        logger.info("[ado_adapter] [get_keyvault_secret] Secret retrieved.")
         return value
     except Exception as e:
-        logger.error(f"[ado_adapter] [get_keyvault_secret] Failed to retrieve secret '{secret_name}' from vault '{name}'.")
+        logger.error("[ado_adapter] [get_keyvault_secret] Failed to retrieve a Secrets Manager secret.")
         raise
 
 
@@ -712,19 +700,19 @@ def ado_sync_secret_to_keyvault(
     source_vault_name: str | None = None,
     override_value: str | None = None,
 ) -> str:
-    """Copy a secret from the source Key Vault (or use override_value) into a target Key Vault."""
-    from vida.utils.AzureSecretsV2 import KeyVaultManager  # type: ignore
-    src_name = source_vault_name or _vault_name_from_env()
-    logger.info(f"[ado_adapter] [sync_secret_to_keyvault] Syncing '{secret_name}' from '{src_name}' -> '{target_vault_name}'.")
+    """Copy a Secrets Manager secret from a source prefix to a target prefix."""
+    source_id = _aws_secret_id(secret_name, _secret_prefix_from_env(source_vault_name))
+    target_id = _aws_secret_id(secret_name, target_vault_name)
+    logger.info("[ado_adapter] [sync_secret_to_keyvault] Syncing a Secrets Manager secret.")
     try:
-        value = override_value or KeyVaultManager(src_name).get_secret(secret_name)
-        if value is None:
-            raise ValueError(f"Secret '{secret_name}' not found in source vault '{src_name}'.")
-        KeyVaultManager(target_vault_name).set_secret(secret_name, value)
-        logger.info(f"[ado_adapter] [sync_secret_to_keyvault] Secret '{secret_name}' synced to '{target_vault_name}'.")
-        return f"Secret '{secret_name}' synced to vault '{target_vault_name}'."
+        value = override_value or aws_get_secret(source_id)
+        if not value:
+            raise ValueError("The requested source Secrets Manager secret was not found or is empty.")
+        aws_set_secret(target_id, value)
+        logger.info("[ado_adapter] [sync_secret_to_keyvault] Secret synced.")
+        return "Secret synced to AWS Secrets Manager."
     except Exception as e:
-        logger.error(f"[ado_adapter] [sync_secret_to_keyvault] Failed to sync secret '{secret_name}' to '{target_vault_name}'.")
+        logger.error("[ado_adapter] [sync_secret_to_keyvault] Failed to sync a Secrets Manager secret.")
         raise
 
 
@@ -734,23 +722,22 @@ async def ado_sync_secret_to_github_repo(
     source_vault_name: str | None = None,
     override_value: str | None = None,
 ) -> str:
-    """Read a secret from Azure Key Vault and upsert it as a GitHub Actions repo secret."""
-    from vida.utils.AzureSecretsV2 import KeyVaultManager  # type: ignore
+    """Read a Secrets Manager secret and upsert it as a GitHub Actions repo secret."""
     from vida.adapters.github.git_write import set_github_secret  # type: ignore
-    src_name = source_vault_name or _vault_name_from_env()
+    source_prefix = _secret_prefix_from_env(source_vault_name)
     # KV uses hyphens; GitHub secrets require underscores
     kv_secret_name = secret_name
     github_secret_name = secret_name.replace("-", "_")
-    logger.info(f"[ado_adapter] [sync_secret_to_github_repo] Syncing '{kv_secret_name}' (KV) -> '{github_secret_name}' (GitHub) on repo '{repo}'.")
+    logger.info(f"[ado_adapter] [sync_secret_to_github_repo] Syncing secret '{github_secret_name}' to GitHub repo '{repo}'.")
     try:
-        value = override_value or KeyVaultManager(src_name).get_secret(kv_secret_name)
-        if value is None:
-            raise ValueError(f"Secret '{kv_secret_name}' not found in source vault '{src_name}'.")
+        value = override_value or ado_get_keyvault_secret(kv_secret_name, source_prefix)
+        if not value:
+            raise ValueError("The requested source Secrets Manager secret was not found or is empty.")
         await set_github_secret(repo_full_name=repo, secret_name=github_secret_name, secret_value=value)
-        logger.info(f"[ado_adapter] [sync_secret_to_github_repo] Secret '{kv_secret_name}' synced as '{github_secret_name}' to GitHub repo '{repo}'.")
-        return f"Secret '{kv_secret_name}' synced as '{github_secret_name}' to GitHub repo '{repo}'."
+        logger.info(f"[ado_adapter] [sync_secret_to_github_repo] Secret synced to GitHub repo '{repo}'.")
+        return f"Secret synced as '{github_secret_name}' to GitHub repo '{repo}'."
     except Exception as e:
-        logger.error(f"[ado_adapter] [sync_secret_to_github_repo] Failed to sync secret '{kv_secret_name}' to repo '{repo}'.")
+        logger.error(f"[ado_adapter] [sync_secret_to_github_repo] Failed to sync a secret to repo '{repo}'.")
         raise
 
 
@@ -761,22 +748,21 @@ def ado_sync_secret_to_github_org(
     override_value: str | None = None,
     visibility: str = "all",
 ) -> str:
-    """Read a secret from Azure Key Vault and upsert it as a GitHub Actions org-level secret."""
-    from vida.utils.AzureSecretsV2 import KeyVaultManager  # type: ignore
+    """Read a Secrets Manager secret and upsert it as a GitHub Actions org-level secret."""
     from vida.adapters.github.git_write import org_create_or_update_secret  # type: ignore
-    src_name = source_vault_name or _vault_name_from_env()
+    source_prefix = _secret_prefix_from_env(source_vault_name)
     kv_secret_name = secret_name
     github_secret_name = secret_name.replace("-", "_")
-    logger.info(f"[ado_adapter] [sync_secret_to_github_org] Syncing '{kv_secret_name}' (KV) -> '{github_secret_name}' (GitHub) on org '{org}'.")
+    logger.info(f"[ado_adapter] [sync_secret_to_github_org] Syncing secret '{github_secret_name}' to GitHub org '{org}'.")
     try:
-        value = override_value or KeyVaultManager(src_name).get_secret(kv_secret_name)
-        if value is None:
-            raise ValueError(f"Secret '{kv_secret_name}' not found in source vault '{src_name}'.")
+        value = override_value or ado_get_keyvault_secret(kv_secret_name, source_prefix)
+        if not value:
+            raise ValueError("The requested source Secrets Manager secret was not found or is empty.")
         org_create_or_update_secret(name=github_secret_name, value=value, org_name=org, visibility=visibility)
-        logger.info(f"[ado_adapter] [sync_secret_to_github_org] Secret '{kv_secret_name}' synced as '{github_secret_name}' to GitHub org '{org}'.")
-        return f"Secret '{kv_secret_name}' synced as '{github_secret_name}' to GitHub org '{org}' (visibility='{visibility}')."
+        logger.info(f"[ado_adapter] [sync_secret_to_github_org] Secret synced to GitHub org '{org}'.")
+        return f"Secret synced as '{github_secret_name}' to GitHub org '{org}' (visibility='{visibility}')."
     except Exception as e:
-        logger.error(f"[ado_adapter] [sync_secret_to_github_org] Failed to sync secret '{kv_secret_name}' to org '{org}'.")
+        logger.error(f"[ado_adapter] [sync_secret_to_github_org] Failed to sync a secret to org '{org}'.")
         raise
 
 
@@ -812,13 +798,13 @@ def ado_sync_kv_to_github_repo_variable(
     var_name: str | None = None,
     vault_name: str | None = None,
 ) -> str:
-    """Read a secret from Key Vault and upsert it as a GitHub Actions repo variable. Value never exposed to agent."""
+    """Read a Secrets Manager secret and upsert it as a GitHub Actions repo variable."""
     from vida.adapters.github.git_write import repo_create_or_update_variable  # type: ignore
-    src_name = vault_name or _vault_name_from_env()
+    source_prefix = _secret_prefix_from_env(vault_name)
     github_var_name = (var_name or kv_secret_name).replace("-", "_")
-    logger.info(f"[ado_adapter] [sync_kv_to_github_repo_variable] Syncing KV secret '{kv_secret_name}' -> GitHub variable '{github_var_name}' on repo '{repo}'.")
+    logger.info(f"[ado_adapter] [sync_kv_to_github_repo_variable] Syncing secret to GitHub variable '{github_var_name}' on repo '{repo}'.")
     try:
-        value = ado_get_keyvault_secret(kv_secret_name, src_name)
+        value = ado_get_keyvault_secret(kv_secret_name, source_prefix)
         repo_create_or_update_variable(name=github_var_name, value=value, repo_name=repo)
         del value
         logger.info(f"[ado_adapter] [sync_kv_to_github_repo_variable] Variable '{github_var_name}' set on repo '{repo}'.")
@@ -835,13 +821,13 @@ def ado_sync_kv_to_github_org_variable(
     vault_name: str | None = None,
     visibility: str = "all",
 ) -> str:
-    """Read a secret from Key Vault and upsert it as a GitHub Actions org variable. Value never exposed to agent."""
+    """Read a Secrets Manager secret and upsert it as a GitHub Actions org variable."""
     from vida.adapters.github.git_write import org_create_or_update_variable  # type: ignore
-    src_name = vault_name or _vault_name_from_env()
+    source_prefix = _secret_prefix_from_env(vault_name)
     github_var_name = (var_name or kv_secret_name).replace("-", "_")
-    logger.info(f"[ado_adapter] [sync_kv_to_github_org_variable] Syncing KV secret '{kv_secret_name}' -> GitHub variable '{github_var_name}' on org '{org}'.")
+    logger.info(f"[ado_adapter] [sync_kv_to_github_org_variable] Syncing secret to GitHub variable '{github_var_name}' on org '{org}'.")
     try:
-        value = ado_get_keyvault_secret(kv_secret_name, src_name)
+        value = ado_get_keyvault_secret(kv_secret_name, source_prefix)
         org_create_or_update_variable(name=github_var_name, value=value, org_name=org, visibility=visibility)
         del value
         logger.info(f"[ado_adapter] [sync_kv_to_github_org_variable] Variable '{github_var_name}' set on org '{org}'.")
@@ -851,10 +837,10 @@ def ado_sync_kv_to_github_org_variable(
         raise
 
 
-def _vault_name_from_env() -> str:
-    """Derive Key Vault name from Azure_Secrets_URL env var."""
-    url = os.environ.get("Azure_Secrets_URL", "")
-    if not url:
-        raise EnvironmentError("Azure_Secrets_URL is not set and no vault_name was provided.")
-    # https://<vault-name>.vault.azure.net/ -> <vault-name>
-    return url.rstrip("/").split("//")[-1].split(".")[0]
+def _secret_prefix_from_env(vault_name: str | None = None) -> str:
+    """Resolve the optional AWS Secrets Manager secret-name prefix."""
+    return (vault_name or os.environ.get("AWS_SECRETS_MANAGER_SECRET_PREFIX", "")).strip("/")
+
+
+def _aws_secret_id(secret_name: str, prefix: str = "") -> str:
+    return f"{prefix}/{secret_name.lstrip('/')}" if prefix else secret_name
